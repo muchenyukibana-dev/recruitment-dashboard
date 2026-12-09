@@ -1,13 +1,15 @@
 import streamlit as st
-import streamlit.components.v1 as components
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 import pandas as pd
 import re
 import time
-from datetime import datetime, timedelta
+import logging
+from datetime import datetime
 import unicodedata
 import random
+
+logger = logging.getLogger(__name__)
 
 # ==========================================
 # 🔧 配置区域
@@ -49,9 +51,10 @@ QUARTERLY_GOAL_INTERN = 87
 MONTHLY_GOAL = 116
 QUARTERLY_TEAM_GOAL = 348
 
-API_DELAY_BASE = 0.5
+API_DELAY_BASE = 0.5      # 仅用于限流重试时的退避基数
 API_DELAY_JITTER = 0.3
 MAX_RETRIES = 5
+CACHE_TTL = 600           # 缓存 10 分钟
 
 # ==========================================
 
@@ -77,11 +80,10 @@ st.markdown("""
         -webkit-text-stroke: 2px #000;
     }
 
-     .stButton {
+    .stButton {
         display: flex;
         justify-content: center;
         width: 100%;
-        margin-left: 200px; 
     }
     .stButton>button {
         background-color: #FF4757;
@@ -89,8 +91,8 @@ st.markdown("""
         border: 4px solid #000;
         border-radius: 15px;
         font-family: 'Press Start 2P', monospace;
-        font-size: 24px !important; 
-        padding: 20px 40px !important; 
+        font-size: 24px !important;
+        padding: 20px 40px !important;
         box-shadow: 0px 8px 0px #a71c2a;
         transition: all 0.1s;
         width: 100%;
@@ -143,24 +145,24 @@ st.markdown("""
         justify-content: flex-end;
     }
 
-    .pit-fill-season { 
+    .pit-fill-season {
         background-image: linear-gradient(45deg, #3742fa 25%, #5352ed 25%, #5352ed 50%, #3742fa 50%, #3742fa 75%, #5352ed 75%, #5352ed 100%);
         background-size: 50px 50px;
         animation: barberpole 3s linear infinite;
-        height: 100%; 
-        display: flex; 
-        align-items: center; 
-        justify-content: flex-end; 
+        height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
     }
 
-    .money-fill { 
+    .money-fill {
         background-image: linear-gradient(45deg, #2ed573 25%, #7bed9f 25%, #7bed9f 50%, #2ed573 50%, #2ed573 75%, #7bed9f 75%, #7bed9f 100%);
         background-size: 50px 50px;
         animation: barberpole 4s linear infinite;
-        height: 100%; 
-        display: flex; 
-        align-items: center; 
-        justify-content: flex-end; 
+        height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
     }
 
     .cv-fill {
@@ -225,16 +227,6 @@ st.markdown("""
     }
     @keyframes bounce { from { transform: translateY(0); } to { transform: translateY(-2px); } }
 
-    .status-badge-loading {
-        background-color: #feca57;
-        color: #000;
-        padding: 8px 12px;
-        border-radius: 20px;
-        border: 2px solid #000;
-        font-size: 0.6em;
-        box-shadow: 2px 2px 0px #000;
-    }
-
     .sub-label {
         font-family: 'Fredoka One', sans-serif;
         font-size: 0.8em;
@@ -295,6 +287,7 @@ st.markdown("""
     </style>
     """, unsafe_allow_html=True)
 
+
 # ==========================================
 # 🧮 工具函数
 # ==========================================
@@ -304,20 +297,21 @@ def exponential_backoff(retry_count):
 
 
 def safe_google_api_call(func, *args, **kwargs):
+    """成功时不再 sleep；只有遇到限流(429/quota)才退避重试。
+    其他错误记录到日志并返回 None（不在缓存函数内调用 st.*）。"""
+    last_err = None
     for retry in range(MAX_RETRIES):
         try:
-            time.sleep(API_DELAY_BASE + random.uniform(0, API_DELAY_JITTER))
             return func(*args, **kwargs)
         except Exception as e:
-            if "429" in str(e) or "quota" in str(e).lower() or "limit" in str(e).lower():
-                wait = exponential_backoff(retry)
-                # st.warning(f"API限流，{wait:.1f}秒后重试 ({retry + 1}/{MAX_RETRIES})")
-                time.sleep(wait)
+            last_err = e
+            msg = str(e).lower()
+            if "429" in msg or "quota" in msg or "rate limit" in msg:
+                time.sleep(exponential_backoff(retry))
                 continue
-            else:
-                st.error(f"API失败: {str(e)}")
-                return None
-    # st.error("达到最大重试次数")
+            logger.warning("Google API 调用失败: %s", e)
+            return None
+    logger.warning("达到最大重试次数: %s", last_err)
     return None
 
 
@@ -343,66 +337,29 @@ def calculate_commission_tier(total_gp, base_salary, is_team_lead=False):
         return 3, 3
 
 
-# ==========================================
-# 🔍 核心：按【季度】判断是否达标（历史季度不随本月变化）
-# ==========================================
 def is_qualified_by_quarter(role, cv_qtr, gp_qtr, base_salary, is_team_lead):
     is_intern = (role == "Intern")
     if is_intern:
         return cv_qtr >= QUARTERLY_GOAL_INTERN
     target_multi = 4.5 if is_team_lead else 9.0
     fin_target = base_salary * target_multi
-    fin_ok = (gp_qtr >= fin_target)
-    rec_ok = (cv_qtr >= QUARTERLY_INDIVIDUAL_GOAL)
-    return fin_ok or rec_ok
+    return (gp_qtr >= fin_target) or (cv_qtr >= QUARTERLY_INDIVIDUAL_GOAL)
 
 
 # ==========================================
-# 🧮 佣金：直接从指定Sheet读取（不再计算）
+# 🔗 Google 连接（资源级缓存，只连一次）
 # ==========================================
-def get_commission_from_sheet(client, consultant_name):
-    """直接从 1A3K3RLlVNzCSCI-AkXAh8-K99gDSpCM7L9oNOCY0Obs 读取佣金"""
-    try:
-        sheet = safe_google_api_call(client.open_by_key, COMMISSION_SUMMARY_ID)
-        ws = safe_google_api_call(sheet.worksheet, COMMISSION_TAB_NAME)
-        data = safe_google_api_call(ws.get_all_records)
-        df = pd.DataFrame(data)
-
-        if df.empty:
-            return 0.0
-
-        # 模糊匹配顾问姓名
-        n_norm = normalize_text(consultant_name)
-        df["name_norm"] = df["Consultant"].apply(normalize_text)
-        match_row = df[df["name_norm"].str.contains(n_norm) | (df["name_norm"] == n_norm)]
-
-        if match_row.empty:
-            return 0.0
-
-        # 取最新的Final_Commission
-        match_row["Month"] = pd.to_datetime(match_row["Month"], errors='coerce')
-        latest_row = match_row.sort_values("Month", ascending=False).iloc[0]
-        return float(latest_row.get("Final_Commission", 0.0))
-    except Exception as e:
-        st.warning(f"读取{consultant_name}佣金失败: {str(e)}")
-        return 0.0
-
-
-# ==========================================
-# 🔗 Google 连接
-# ==========================================
+@st.cache_resource(show_spinner=False)
 def connect_to_google():
     scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
     try:
         if "gcp_service_account" in st.secrets:
             creds_dict = dict(st.secrets["gcp_service_account"])
             creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
-            return safe_google_api_call(gspread.authorize, creds)
-        else:
-            st.error("未配置GCP密钥")
-            return None
+            return gspread.authorize(creds)
+        return None
     except Exception as e:
-        st.error(f"连接失败: {e}")
+        logger.warning("连接失败: %s", e)
         return None
 
 
@@ -417,97 +374,105 @@ def get_quarter_info():
     return qtr_tabs, q, s, e, y
 
 
-def get_all_month_tabs(client, cfg):
-    try:
-        sheet = safe_google_api_call(client.open_by_key, cfg["id"])
-        if not sheet:
-            return []
-        titles = safe_google_api_call(lambda: [w.title for w in sheet.worksheets()])
-        valid = [t for t in titles if re.fullmatch(r"\d{6}", t)]
-        valid.sort()
-        return valid
-    except:
-        return []
-
-
-def fetch_role(client, sheet_id):
-    try:
-        sheet = safe_google_api_call(client.open_by_key, sheet_id)
-        if not sheet:
-            return "Full-Time", False, "Consultant"
-        try:
-            ws = safe_google_api_call(sheet.worksheet, "Credentials")
-        except:
-            ws = safe_google_api_call(sheet.get_worksheet, 0)
-        if not ws:
-            return "Full-Time", False, "Consultant"
-        rng = safe_google_api_call(ws.range, "A1:B1")
-        if not rng:
-            return "Full-Time", False, "Consultant"
-        a1 = rng[0].value.strip().lower()
-        b1 = rng[1].value.strip()
-        title = b1 if "title" in a1 else "Consultant"
-        is_intern = "intern" in title.lower()
-        is_lead = "team lead" in title.lower() or "manager" in title.lower()
-        role = "Intern" if is_intern else "Full-Time"
-        return role, is_lead, title.title()
-    except:
+# ==========================================
+# 📥 数据读取（全部带缓存）
+# ==========================================
+def _parse_role(ws):
+    rng = safe_google_api_call(ws.range, "A1:B1")
+    if not rng or len(rng) < 2:
         return "Full-Time", False, "Consultant"
+    a1 = rng[0].value.strip().lower()
+    b1 = rng[1].value.strip()
+    title = b1 if "title" in a1 and b1 else "Consultant"
+    is_intern = "intern" in title.lower()
+    is_lead = "team lead" in title.lower() or "manager" in title.lower()
+    role = "Intern" if is_intern else "Full-Time"
+    return role, is_lead, title.title()
 
 
-def fetch_cv_one_month(client, cfg, month_tab):
-    sid = cfg["id"]
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def load_team(_client, team_cfg):
+    """读取每个人的角色。每人只 open 一次表格。"""
+    team = []
+    for cfg in team_cfg:
+        role, lead, title = "Full-Time", False, "Consultant"
+        sheet = safe_google_api_call(_client.open_by_key, cfg["id"])
+        if sheet:
+            ws = safe_google_api_call(sheet.worksheet, "Credentials")
+            if ws is None:
+                ws = safe_google_api_call(sheet.get_worksheet, 0)
+            if ws is not None:
+                role, lead, title = _parse_role(ws)
+        team.append({**cfg, "role": role, "is_team_lead": lead, "title": title})
+    return team
+
+
+def parse_cv_rows(rows, cfg, month_tab):
     key = cfg.get("keyword", "Name")
     comp = ["Company", "Client", "Cliente", "公司名称", "客户"]
     pos = ["Position", "Role", "Posición", "职位", "岗位"]
-    try:
-        sheet = safe_google_api_call(client.open_by_key, sid)
-        ws = safe_google_api_call(sheet.worksheet, month_tab)
-        if not ws:
-            return 0, []
-        rows = safe_google_api_call(ws.get_all_values)
-        cnt = 0
-        det = []
-        curr_c = "Unknown"
-        curr_p = "Unknown"
-        for r in rows:
-            if not r:
+    cnt, det = 0, []
+    curr_c = curr_p = "Unknown"
+    for r in rows:
+        if not r:
+            continue
+        cl = [str(x).strip() for x in r]
+        if key in cl:
+            i = cl.index(key)
+            cs = [x for x in cl[i + 1:] if x]
+            cnt += len(cs)
+            det += [{"Consultant": cfg["name"], "Company": curr_c,
+                     "Position": curr_p, "Month": month_tab, "Count": 1} for _ in cs]
+        elif cl and cl[0] in comp:
+            curr_c = cl[1] if len(cl) > 1 else "Unknown"
+        elif cl and cl[0] in pos:
+            curr_p = cl[1] if len(cl) > 1 else "Unknown"
+    return cnt, det
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def load_cv_data(_client, team_cfg, qtr_tabs, curr_mm):
+    """只读本季度的月份 tab；每人只 open 一次表格。"""
+    monthly, qtr, details, errors = {}, {}, [], []
+    for cfg in team_cfg:
+        name = cfg["name"]
+        monthly[name], qtr[name] = 0, 0
+        sheet = safe_google_api_call(_client.open_by_key, cfg["id"])
+        if not sheet:
+            errors.append(f"无法打开 {name} 的表格")
+            continue
+        worksheets = safe_google_api_call(sheet.worksheets) or []
+        titles = {w.title: w for w in worksheets}
+        for m in qtr_tabs:
+            if m not in titles:
                 continue
-            cl = [str(x).strip() for x in r]
-            try:
-                i = cl.index(key)
-                cs = [x for x in cl[i + 1:] if x]
-                cnt += len(cs)
-                for _ in cs:
-                    det.append({
-                        "Consultant": cfg["name"],
-                        "Company": curr_c,
-                        "Position": curr_p,
-                        "Month": month_tab,
-                        "Count": 1  # 修复KeyError：添加Count列
-                    })
-            except ValueError:
-                if cl and cl[0] in comp:
-                    curr_c = cl[1] if len(cl) > 1 else "Unknown"
-                elif cl and cl[0] in pos:
-                    curr_p = cl[1] if len(cl) > 1 else "Unknown"
-        return cnt, det
-    except:
-        return 0, []
+            rows = safe_google_api_call(titles[m].get_all_values)
+            if rows is None:
+                errors.append(f"读取 {name} 的 {m} 失败")
+                continue
+            cnt, det = parse_cv_rows(rows, cfg, m)
+            details += det
+            qtr[name] += cnt
+            if m == curr_mm:
+                monthly[name] = cnt
+    return monthly, qtr, details, errors
 
 
-def fetch_financial_df(client, year, s, e):
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def fetch_financial_df(_client, team_names, year, s, e):
     try:
-        sheet = safe_google_api_call(client.open_by_key, SALES_SHEET_ID)
+        sheet = safe_google_api_call(_client.open_by_key, SALES_SHEET_ID)
         if not sheet:
             return pd.DataFrame()
-        try:
-            ws = safe_google_api_call(sheet.worksheet, SALES_TAB_NAME)
-        except:
+        ws = safe_google_api_call(sheet.worksheet, SALES_TAB_NAME)
+        if ws is None:
             ws = safe_google_api_call(sheet.get_worksheet, 0)
+        if ws is None:
+            return pd.DataFrame()
         rows = safe_google_api_call(ws.get_all_values)
         if not rows:
             return pd.DataFrame()
+
         cc, co, cp, cs, cpt = -1, -1, -1, -1, -1
         found = False
         rec = []
@@ -526,6 +491,8 @@ def fetch_financial_df(client, year, s, e):
                     found = True
                     continue
             else:
+                if min(cc, co, cs) < 0:
+                    return pd.DataFrame()
                 ru = " ".join(rl).upper()
                 if "POSITION" in ru and "PLACED" not in ru:
                     break
@@ -540,7 +507,7 @@ def fetch_financial_df(client, year, s, e):
                     try:
                         od = datetime.strptime(od_str, f)
                         break
-                    except:
+                    except Exception:
                         pass
                 if not od:
                     continue
@@ -548,17 +515,17 @@ def fetch_financial_df(client, year, s, e):
                     continue
                 match = "Unknown"
                 n_norm = normalize_text(name)
-                for t in TEAM_CONFIG_TEMPLATE:
-                    t_norm = normalize_text(t["name"])
+                for t_name in team_names:
+                    t_norm = normalize_text(t_name)
                     if t_norm in n_norm or n_norm in t_norm:
-                        match = t["name"]
+                        match = t_name
                         break
                 if match == "Unknown":
                     continue
                 sal_raw = str(r[cs]).replace(',', '').replace('$', '').replace('MXN', '').strip()
                 try:
                     sal = float(sal_raw)
-                except:
+                except Exception:
                     sal = 0
                 pct = 1.0
                 if cpt != -1 and len(r) > cpt:
@@ -566,7 +533,7 @@ def fetch_financial_df(client, year, s, e):
                     try:
                         pf = float(ps)
                         pct = pf / 100 if pf > 1 else pf
-                    except:
+                    except Exception:
                         pct = 1.0
                 factor = 1.0 if sal < 20000 else 1.5
                 gp = sal * factor * pct
@@ -582,75 +549,104 @@ def fetch_financial_df(client, year, s, e):
                     "Status": stat
                 })
         return pd.DataFrame(rec)
-    except:
+    except Exception as ex:
+        logger.warning("读取财务数据失败: %s", ex)
         return pd.DataFrame()
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def load_commission_df(_client):
+    """整张佣金表只读一次。"""
+    sheet = safe_google_api_call(_client.open_by_key, COMMISSION_SUMMARY_ID)
+    if not sheet:
+        return pd.DataFrame()
+    ws = safe_google_api_call(sheet.worksheet, COMMISSION_TAB_NAME)
+    if ws is None:
+        return pd.DataFrame()
+    data = safe_google_api_call(ws.get_all_records)
+    if not data:
+        return pd.DataFrame()
+    df = pd.DataFrame(data)
+    if "Consultant" not in df.columns:
+        return pd.DataFrame()
+    df["name_norm"] = df["Consultant"].apply(normalize_text)
+    if "Month" in df.columns:
+        df["Month"] = pd.to_datetime(df["Month"], errors="coerce")
+    return df
+
+
+def lookup_commission(df_comm, consultant_name):
+    if df_comm is None or df_comm.empty:
+        return 0.0
+    n_norm = normalize_text(consultant_name)
+    match_row = df_comm[(df_comm["name_norm"] == n_norm) |
+                        (df_comm["name_norm"].str.contains(n_norm, regex=False))].copy()
+    if match_row.empty:
+        return 0.0
+    if "Month" in match_row.columns:
+        match_row = match_row.sort_values("Month", ascending=False)
+    try:
+        return float(match_row.iloc[0].get("Final_Commission", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 # ==========================================
 # 🎨 UI 渲染函数
 # ==========================================
-def render_bar(cur, goal, cls, lbl, boss=False):
+def bar_html(cur, goal, cls, lbl, boss=False):
     pct = (cur / goal) * 100 if goal > 0 else 0
     dp = min(pct, 100)
     h = "pit-height-boss" if boss else "pit-height-std"
     cat = "🎉" if pct >= 100 else ""
-    st.markdown(f"""
+    return f"""
     <div style="margin-bottom:5px;">
         <div class="sub-label">{lbl} ({pct:.1f}%)</div>
         <div class="pit-container {h}">
             <div class="{cls}" style="width:{dp}%; height:100%;">
-                <div class="cat-squad" style="top:{'15px' if boss else '5px'}">{cat}</div>
+                <div class="cat-squad">{cat}</div>
             </div>
         </div>
     </div>
-    """, unsafe_allow_html=True)
+    """
 
 
 def render_card(conf, qcv, gp_actual, gp_target, comm, level, idx):
-    """渲染个人卡片（恢复GP进度条、LEVEL标签）"""
+    """整张卡片拼成一个 HTML 字符串，一次输出，避免 div 被 Streamlit 拆开。"""
     name = conf["name"]
-    role = conf["role"]
     is_lead = conf.get("is_team_lead", False)
-    is_intern = (role == "Intern")
-    base = conf["base_salary"]
+    is_intern = (conf["role"] == "Intern")
     crown = "👑" if is_lead else ""
     border = f"card-border-{(idx % 4) + 1}"
+    level_text = f"LEVEL {level}"
 
-    # LEVEL 标签文本
-    level_text = f"LEVEL {level}" if level > 0 else "LEVEL 0"
-
-    st.markdown(f"""
+    parts = [f"""
     <div class="player-card {border}">
         <div class="player-header">
             <div class="player-name">{name} {crown}</div>
             <div class="status-badge-pass">{level_text}</div>
         </div>
-    """, unsafe_allow_html=True)
+    """]
 
-    # Q.CVs 进度条
-    if is_intern:
-        render_bar(qcv, QUARTERLY_GOAL_INTERN, "cv-fill", "Q. CVs")
-    else:
-        render_bar(qcv, QUARTERLY_INDIVIDUAL_GOAL, "cv-fill", "Q. CVs")
+    parts.append(bar_html(qcv, QUARTERLY_GOAL_INTERN if is_intern else QUARTERLY_INDIVIDUAL_GOAL,
+                          "cv-fill", "Q. CVs"))
 
-    # GP TARGET 进度条（恢复）
     if not is_intern:
-        render_bar(gp_actual, gp_target, "money-fill", "GP TARGET")
+        parts.append(bar_html(gp_actual, gp_target, "money-fill", "GP TARGET"))
 
-    # 佣金显示
     if is_intern:
-        st.markdown("""<div class="comm-locked">INTERNSHIP TRACK</div>""", unsafe_allow_html=True)
+        parts.append('<div class="comm-locked">INTERNSHIP TRACK</div>')
+    elif comm > 0:
+        parts.append(f'<div class="comm-unlocked">💰 UNLOCKED: ${comm:,.2f}</div>')
     else:
-        if comm > 0:
-            st.markdown(f"""<div class="comm-unlocked">💰 UNLOCKED: ${comm:,.2f}</div>""", unsafe_allow_html=True)
-        else:
-            st.markdown("""<div class="comm-locked">🔒 LOCKED</div>""", unsafe_allow_html=True)
+        parts.append('<div class="comm-locked">🔒 LOCKED</div>')
 
-    st.markdown("</div>", unsafe_allow_html=True)
+    parts.append("</div>")
+    st.markdown("".join(parts), unsafe_allow_html=True)
 
 
 # ==========================================
-# 🚀 主程序（完全重写，修复所有问题）
+# 🚀 主程序
 # ==========================================
 def main():
     qtr_tabs, q_num, s_m, e_m, year = get_quarter_info()
@@ -658,60 +654,47 @@ def main():
 
     st.title("👾 FILL THE PIT 👾")
 
-    # 修复：PRESS START 按钮居中
-    st.markdown('<div class="start-button-container">', unsafe_allow_html=True)
-    go = st.button("🚩 PRESS START")
-    st.markdown('</div>', unsafe_allow_html=True)
+    # 按钮居中：用三列，按钮放中间
+    _, mid, _ = st.columns([1, 1, 1])
+    with mid:
+        if st.button("🚩 PRESS START"):
+            st.session_state["started"] = True
 
-    if not go:
+    if not st.session_state.get("started"):
         return
+
+    with st.sidebar:
+        if st.button("🔄 刷新数据（清除缓存）"):
+            st.cache_data.clear()
+            st.rerun()
 
     client = connect_to_google()
     if not client:
+        st.error("未配置 GCP 密钥或连接失败，请检查 st.secrets['gcp_service_account']")
         return
 
-    team = []
-    status = st.empty()
-    status.info("🔐 LOADING TEAM...")
-    for t in TEAM_CONFIG_TEMPLATE:
-        role, lead, title = fetch_role(client, t["id"])
-        team.append({**t, "role": role, "is_team_lead": lead, "title": title})
-    status.empty()
+    t0 = time.time()
 
-    # 全局明细（修复Count列）
-    all_details = []
+    with st.spinner("🔐 LOADING TEAM..."):
+        team = load_team(client, TEAM_CONFIG_TEMPLATE)
 
-    # 1）当月 CV
-    monthly_cv = {}
-    for p in team:
-        monthly_cv[p["name"]] = 0
+    with st.spinner("📥 读取简历数据..."):
+        monthly_cv, qtr_cv, all_details, cv_errors = load_cv_data(
+            client, TEAM_CONFIG_TEMPLATE, qtr_tabs, curr_mm)
 
-    # 2）本季度 CV（只算Q1三个月）
-    qtr_cv = {}
-    for p in team:
-        qtr_cv[p["name"]] = 0
+    with st.spinner("💰 读取财务与佣金数据..."):
+        team_names = tuple(t["name"] for t in team)
+        df_sales = fetch_financial_df(client, team_names, year, s_m, e_m)
+        df_comm = load_commission_df(client)
 
-    with st.spinner("📥 读取所有简历数据..."):
-        for p in team:
-            all_mons = get_all_month_tabs(client, p)
-            p_month = 0
-            p_qtr = 0
-            for m in all_mons:
-                cnt, det = fetch_cv_one_month(client, p, m)
-                all_details.extend(det)
-                # 当月
-                if m == curr_mm:
-                    p_month = cnt
-                # 本季度
-                if m in qtr_tabs:
-                    p_qtr += cnt
-            monthly_cv[p["name"]] = p_month
-            qtr_cv[p["name"]] = p_qtr
+    st.caption(f"数据读取耗时 {time.time() - t0:.1f}s（10 分钟内重复点击会走缓存）")
 
-    # 财务数据（用于计算GP TARGET和LEVEL）
-    df_sales = fetch_financial_df(client, year, s_m, e_m)
+    if cv_errors:
+        with st.expander("⚠️ 部分数据读取失败", expanded=True):
+            for err in cv_errors:
+                st.write(f"- {err}")
 
-    # 月度团队目标
+    # ---------- 月度团队目标 ----------
     mt = sum(monthly_cv.values())
     st.markdown(f'<div class="header-bordered" style="border-color:#feca57;">🏆 TEAM MONTHLY GOAL ({curr_mm})</div>',
                 unsafe_allow_html=True)
@@ -724,7 +707,7 @@ def main():
         <div class="sub-label" style="font-size:1.2em;text-align:center;">{int(v)} / {MONTHLY_GOAL} CVs</div>
         <div class="pit-container pit-height-boss">
             <div class="pit-fill-boss" style="width:{min((v / MONTHLY_GOAL) * 100, 100)}%;">
-                <div class="cat-squad" style="font-size:40px;top:5px;">🔥</div>
+                <div class="cat-squad" style="font-size:40px;">🔥</div>
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -740,7 +723,7 @@ def main():
         st.balloons()
         time.sleep(1)
 
-    # 季度团队目标
+    # ---------- 季度团队目标 ----------
     qt = sum(qtr_cv.values())
     st.markdown(
         f'<div class="header-bordered" style="border-color:#54a0ff;margin-top:20px;">🌊 TEAM QUARTERLY GOAL (Q{q_num})</div>',
@@ -752,46 +735,41 @@ def main():
         <div class="sub-label" style="font-size:1.2em;text-align:center;">{int(v)} / {QUARTERLY_TEAM_GOAL} CVs</div>
         <div class="pit-container pit-height-boss">
             <div class="pit-fill-season" style="width:{min((v / QUARTERLY_TEAM_GOAL) * 100, 100)}%;">
-                <div class="cat-squad" style="font-size:40px;top:5px;">🌊</div>
+                <div class="cat-squad" style="font-size:40px;">🌊</div>
             </div>
         </div>
         """, unsafe_allow_html=True)
         time.sleep(0.01)
 
-    # 个人卡片：恢复GP TARGET、LEVEL，佣金从指定Sheet读取
+    # ---------- 个人卡片 ----------
     st.markdown("<br>", unsafe_allow_html=True)
     st.markdown(f'<div class="header-bordered" style="border-color:#48dbfb;">❄️ PLAYER STATS (Q{q_num})</div>',
                 unsafe_allow_html=True)
-    r1 = st.columns(2)
-    r2 = st.columns(2)
-    cols = r1 + r2
+    cols = st.columns(2) + st.columns(2)
 
     for i, p in enumerate(team):
         name = p["name"]
-        qcv = qtr_cv[name]
+        qcv = qtr_cv.get(name, 0)
         base_salary = p["base_salary"]
         is_lead = p["is_team_lead"]
         is_intern = (p["role"] == "Intern")
 
-        # 计算GP相关
-        gp_actual = df_sales[df_sales["Consultant"] == name]["GP"].sum() if not df_sales.empty else 0
-        gp_target_multi = 4.5 if is_lead else 9.0
-        gp_target = base_salary * gp_target_multi
-
-        # 计算LEVEL
+        if not df_sales.empty:
+            gp_actual = df_sales[df_sales["Consultant"] == name]["GP"].sum()
+        else:
+            gp_actual = 0
+        gp_target = base_salary * (4.5 if is_lead else 9.0)
         level, _ = calculate_commission_tier(gp_actual, base_salary, is_lead)
-
-        # 读取佣金（从指定Sheet）
-        comm = get_commission_from_sheet(client, name) if not is_intern else 0
+        comm = 0.0 if is_intern else lookup_commission(df_comm, name)
 
         with cols[i]:
             render_card(p, qcv, gp_actual, gp_target, comm, level, i)
 
-    # 日志（修复Count列KeyError）
+    # ---------- 日志 ----------
     if all_details:
         st.markdown("---")
+        df = pd.DataFrame(all_details)
         with st.expander(f"📜 MISSION LOGS ({curr_mm})", expanded=False):
-            df = pd.DataFrame(all_details)
             dfm = df[df["Month"] == curr_mm]
             tabs = st.tabs([x["name"] for x in team])
             for i, t in enumerate(tabs):
@@ -800,14 +778,13 @@ def main():
                     if sub.empty:
                         st.info("NO DATA")
                     else:
-                        # 修复：groupby后sum Count列
-                        agg = sub.groupby(["Company", "Position"])["Count"].sum().reset_index()
-                        agg = agg.sort_values("Count", ascending=False)
+                        agg = (sub.groupby(["Company", "Position"])["Count"].sum()
+                               .reset_index().sort_values("Count", ascending=False))
                         agg["Count"] = agg["Count"].astype(str)
                         st.dataframe(agg, use_container_width=True, hide_index=True)
-        with st.expander("📊 CV SUMMARY", expanded=False):
-            df = pd.DataFrame(all_details)
-            agg = df.groupby(["Company", "Position"])["Count"].sum().reset_index().sort_values("Count", ascending=False)
+        with st.expander("📊 CV SUMMARY (本季度)", expanded=False):
+            agg = (df.groupby(["Company", "Position"])["Count"].sum()
+                   .reset_index().sort_values("Count", ascending=False))
             agg.columns = ["CLIENT", "ROLE", "TOTAL CVs"]
             st.dataframe(agg, use_container_width=True, hide_index=True)
 
