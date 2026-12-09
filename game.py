@@ -106,6 +106,11 @@ st.markdown("""
         box-shadow: 0px 0px 0px #a71c2a;
     }
 
+    .stButton>button p {
+        font-family: 'Press Start 2P', monospace !important;
+        font-size: 20px !important;
+    }
+
     /* --- PROGRESS BARS --- */
     .pit-container {
         background-color: #eee;
@@ -658,9 +663,9 @@ def main():
     st.title("👾 FILL THE PIT 👾")
 
     # 修复：PRESS START 按钮居中
-    st.markdown('<div class="start-button-container">', unsafe_allow_html=True)
-    go = st.button("🚩 PRESS START")
-    st.markdown('</div>', unsafe_allow_html=True)
+    _, mid, _ = st.columns([1, 2, 1])
+    with mid:
+        go = st.button("🚩 PRESS START")
 
     if not go:
         return
