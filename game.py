@@ -581,14 +581,12 @@ def lookup_commission(df_comm, consultant_name):
     n_norm = normalize_text(consultant_name)
     match_row = df_comm[(df_comm["name_norm"] == n_norm) |
                         (df_comm["name_norm"].str.contains(n_norm, regex=False))].copy()
-    if match_row.empty:
+    if match_row.empty or "Final_Commission" not in match_row.columns:
         return 0.0
-    if "Month" in match_row.columns:
-        match_row = match_row.sort_values("Month", ascending=False)
-    try:
-        return float(match_row.iloc[0].get("Final_Commission", 0.0) or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
+    if "Month" in match_row.columns and match_row["Month"].notna().any():
+        latest = match_row["Month"].max()
+        match_row = match_row[match_row["Month"] == latest]
+    return float(pd.to_numeric(match_row["Final_Commission"], errors="coerce").sum())
 
 
 # ==========================================
@@ -655,7 +653,7 @@ def main():
     st.title("👾 FILL THE PIT 👾")
 
     # 按钮居中：用三列，按钮放中间
-    _, mid, _ = st.columns([1, 1, 1])
+    _, mid, _ = st.columns([1, 2, 1])
     with mid:
         if st.button("🚩 PRESS START"):
             st.session_state["started"] = True
