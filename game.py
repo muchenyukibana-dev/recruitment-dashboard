@@ -80,8 +80,7 @@ st.markdown("""
      .stButton {
         display: flex;
         justify-content: center;
-        width: 100%;
-        margin-left: 200px; 
+        width: 100%; 
     }
     .stButton>button {
         background-color: #FF4757;
@@ -306,7 +305,7 @@ def exponential_backoff(retry_count):
 def safe_google_api_call(func, *args, **kwargs):
     for retry in range(MAX_RETRIES):
         try:
-            time.sleep(API_DELAY_BASE + random.uniform(0, API_DELAY_JITTER))
+            time.sleep(0.1)
             return func(*args, **kwargs)
         except Exception as e:
             if "429" in str(e) or "quota" in str(e).lower() or "limit" in str(e).lower():
