@@ -80,7 +80,8 @@ st.markdown("""
      .stButton {
         display: flex;
         justify-content: center;
-        width: 100%; 
+        width: 100%;
+        margin-left: 300px; 
     }
     .stButton>button {
         background-color: #FF4757;
@@ -104,11 +105,6 @@ st.markdown("""
     .stButton>button:active {
         transform: translateY(8px);
         box-shadow: 0px 0px 0px #a71c2a;
-    }
-
-    .stButton>button p {
-        font-family: 'Press Start 2P', monospace !important;
-        font-size: 20px !important;
     }
 
     /* --- PROGRESS BARS --- */
@@ -310,7 +306,7 @@ def exponential_backoff(retry_count):
 def safe_google_api_call(func, *args, **kwargs):
     for retry in range(MAX_RETRIES):
         try:
-            time.sleep(0.1)
+            time.sleep(API_DELAY_BASE + random.uniform(0, API_DELAY_JITTER))
             return func(*args, **kwargs)
         except Exception as e:
             if "429" in str(e) or "quota" in str(e).lower() or "limit" in str(e).lower():
@@ -663,9 +659,9 @@ def main():
     st.title("👾 FILL THE PIT 👾")
 
     # 修复：PRESS START 按钮居中
-    _, mid, _ = st.columns([1, 2, 1])
-    with mid:
-        go = st.button("🚩 PRESS START")
+    st.markdown('<div class="start-button-container">', unsafe_allow_html=True)
+    go = st.button("🚩 PRESS START")
+    st.markdown('</div>', unsafe_allow_html=True)
 
     if not go:
         return
