@@ -81,7 +81,7 @@ st.markdown("""
         display: flex;
         justify-content: center;
         width: 100%;
-        margin-left: 500px; 
+        margin-left: 400px; 
     }
     .stButton>button {
         background-color: #FF4757;
